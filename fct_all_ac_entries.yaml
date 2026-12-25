@@ -1,5 +1,5 @@
 # =============================================================================
-# FCT_ALL_AC_ENTRIES - DRAFT (25 Dec 2026), from the ODS -> STG (S1099_FCT_ALL_AC_ENTRIES_T24) -> CDR
+# FCT_ALL_AC_ENTRIES - DRAFT v2 (25 Dec 2026) - assumptions kept to the minimum (user 25 Dec), from the ODS -> STG (S1099_FCT_ALL_AC_ENTRIES_T24) -> CDR
 #   (FCT_ALL_AC_ENTRIES_T24) mapping sheet (25 Dec). One row per accounting entry: STMT_ENTRY ('S') UNION ALL
 #   CATEG_ENTRY ('C') UNION ALL RE_CONSOL_SPEC_ENTRY ('R'), as the sheet's F_RECORD_TYPE says.
 # GOLD DDL dib_gld_core.fct_all_ac_entries (SHOW CREATE TABLE 25 Dec 2026, 152 cols, Iceberg, partition bus_dt DATE):
@@ -19,7 +19,8 @@
 #   C3 STMT_ENTRY_BANK_SORT_CDE not in bronze -> instrmnt_cd NULL
 #   C3b Interbranch exclusion (sheet, on the PL_CATEGORY and PRODUCT_CATEGORY rows): a row is dropped when pl_category OR
 #      product_category is 12211, 12632, 13866 or 6169
-#   C4 account_branch_cd: ACCOUNT.BRANCH_CODE joined on the entry's account number (ACCOUNT_NO, for R the DEAL_NUMBER)
+#   C4 account_branch_cd: ACCOUNT.BRANCH_CODE joined on ACCOUNT_NO as the sheet says -> STMT / CATEG rows only
+#      (RE_CONSOL has no ACCOUNT_NO -> NULL)
 #   C5 *_key columns ("Technical"): NULL for now.  C5b FUNDS_TRANSFER columns (cr/dr narrative, override, cr/dr
 #      tran narrative) only for STMT rows (sheet: stmt.TRANS_REF = fund.FUNDS_TRANSFER_ID)
 #   C6 additional_text: "Aggregated value of NARRATIVE" (LISTAGG '/ ' example in the sheet; "Check logic -> Swarnali") ->
@@ -29,11 +30,11 @@
 #   C8 account_entry_serial_nbr: sheet maps STMT_ENTRY_ID / CATEG_ENTRY_ID into gold decimal(10,0) -> T24 ids that are
 #      not numbers or longer than 10 digits become NULL (bronze also has ac_entry_sr_no - say if that one is meant)
 #   C9 prcssng_dt: bronze processing_date is STRING -> cast to timestamp; a value not in a date format becomes NULL
-#   C10 system_id (decimal ETL column) NULL; the sheet's V_SYSTEM_ID (T24 application code, text) -> system_id_delete
-#      (the only text system-id column in the gold DDL); t24_ref uses it as the sheet says
+#   C10 system_id (decimal ETL column) NULL; the sheet's V_SYSTEM_ID has no clear gold column -> NOT written
+#      (system_id_delete NULL); t24_ref still uses the source SYSTEM_ID exactly as the sheet's rule
 #   C11 dr_cr_typ_cd: amount 0 -> NULL (sheet gives only negative D / positive C); RE_CONSOL rows NULL (not in the sheet)
-#   C12 not in the sheet: tran_mis_2 / tran_mis_3 / product_category_ck / salary_transfer_company_nm mapped by name from
-#      bronze (txn_mis_2, txn_mis_3, product_category_ck, sal_tfr_comp_name); tran_mis / commsn_mis NULL
+#   C12 not in the sheet -> NULL: tran_mis_2, tran_mis_3, product_category_ck, salary_transfer_company_nm, tran_mis,
+#      commsn_mis (bronze has txn_mis_2 / txn_mis_3 / product_category_ck / sal_tfr_comp_name - map only if the sheet adds them)
 #   Sheet V_FLEX_ACCOUNT_NO: no gold column -> not mapped (ACCOUNT has no flex_account_no either).
 #   Sheet "not available in CATEG_ENTRY" rows are NULL for C rows even where the bronze table has a same-name column.
 #   Personal / card data (customer, account, card_number): count-only checks only.
@@ -213,16 +214,12 @@ source_sql: |
         cast(s.soft_acctng_dtls as string) AS soft_acctng_dtl,
         cast(s.suppress_position as string) AS suppress_position_flg,
         cast(s.suspense_category as string) AS suspense_category_cd,
-        cast(s.system_id as string) AS system_id_delete,
         cast(s.tax_exch_rate as string) AS tax_exchange_rate,
         cast(s.their_ref as string) AS their_ref_id,
         cast(s.transaction_code as string) AS tran_cd,
         cast(s.stmt_entry_id as string) AS tran_ref_nbr,
         cast(s.inputter as string) AS user_id,
-        cast(s.txn_mis_2 as string) AS tran_mis_2,
-        cast(s.txn_mis_3 as string) AS tran_mis_3,
-        cast(s.product_category_ck as string) AS product_category_ck,
-        cast(s.sal_tfr_comp_name as string) AS salary_transfer_company_nm
+        cast(s.system_id as string) AS x_sysid
       FROM s1 s
       LEFT JOIN sn ON s.stmt_entry_id = sn.stmt_entry_id
       LEFT JOIN ft ON s.trans_ref = ft.funds_transfer_id     -- sheet: stmt.TRANS_REF = fund.FUNDS_TRANSFER_ID
@@ -331,16 +328,12 @@ source_sql: |
         cast(c.soft_acctng_dtls as string) AS soft_acctng_dtl,
         cast(c.suppress_position as string) AS suppress_position_flg,
         cast(c.suspense_category as string) AS suspense_category_cd,
-        cast(c.system_id as string) AS system_id_delete,
         cast(NULL as string) AS tax_exchange_rate,
         cast(c.their_reference as string) AS their_ref_id,
         cast(c.transaction_code as string) AS tran_cd,
         cast(c.categ_entry_id as string) AS tran_ref_nbr,
         cast(NULL as string) AS user_id,
-        cast(NULL as string) AS tran_mis_2,
-        cast(NULL as string) AS tran_mis_3,
-        cast(NULL as string) AS product_category_ck,
-        cast(NULL as string) AS salary_transfer_company_nm
+        cast(c.system_id as string) AS x_sysid
       FROM c1 c
       LEFT JOIN cn ON c.categ_entry_id = cn.categ_entry_id
       WHERE coalesce(cast(c.pl_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
@@ -448,38 +441,34 @@ source_sql: |
         cast(NULL as string) AS soft_acctng_dtl,
         cast(NULL as string) AS suppress_position_flg,
         cast(NULL as string) AS suspense_category_cd,
-        cast(r.system_id as string) AS system_id_delete,
         cast(NULL as string) AS tax_exchange_rate,
         cast(NULL as string) AS their_ref_id,
         cast(r.transaction_code as string) AS tran_cd,
         cast(r.spec_entry_id as string) AS tran_ref_nbr,
         cast(NULL as string) AS user_id,
-        cast(r.txn_mis_2 as string) AS tran_mis_2,
-        cast(r.txn_mis_3 as string) AS tran_mis_3,
-        cast(r.product_category_ck as string) AS product_category_ck,
-        cast(NULL as string) AS salary_transfer_company_nm
+        cast(r.system_id as string) AS x_sysid
       FROM r1 r
       WHERE coalesce(cast(r.pl_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
         AND coalesce(cast(r.product_category as string), '') NOT IN ('12211', '12632', '13866', '6169'))
   SELECT u.*,
          acc.branch_code AS account_branch_cd,     -- ACCOUNT.BRANCH_CODE on ACCOUNT_NO -> V_AC_BRANCH
          CASE                                      -- T24_REFERENCE exactly as the sheet
-           WHEN u.system_id_delete = 'FT'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'AAAA' THEN u.ext_ref_nbr
-           WHEN u.system_id_delete = 'TT'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'PP'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'IS'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'AC'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'AA'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'CQ'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'PS'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'RV'   THEN u.rel_ref_id
-           WHEN u.system_id_delete = 'CSM'  THEN u.their_ref_id
-           WHEN u.system_id_delete = 'DC'   THEN u.ext_ref_nbr
+           WHEN u.x_sysid = 'FT'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'AAAA' THEN u.ext_ref_nbr
+           WHEN u.x_sysid = 'TT'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'PP'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'IS'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'AC'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'AA'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'CQ'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'PS'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'RV'   THEN u.rel_ref_id
+           WHEN u.x_sysid = 'CSM'  THEN u.their_ref_id
+           WHEN u.x_sysid = 'DC'   THEN u.ext_ref_nbr
            ELSE ''
          END AS t24_ref
   FROM u
-  LEFT JOIN acc ON u.account_nbr = acc.account_no
+  LEFT JOIN acc ON u.record_typ_cd IN ('S', 'C') AND u.account_nbr = acc.account_no   -- sheet: join on ACCOUNT_NO (STMT / CATEG only)
 
 column_mappings:                                 # same order as the gold DDL
   - {source_expr: "cast(NULL as decimal(19,0))", target_column: fct_all_ac_entries_sk}                           # SK NULL (D-16)
@@ -619,21 +608,21 @@ column_mappings:                                 # same order as the gold DDL
   - {source_expr: "cast(soft_acctng_dtl as string)", target_column: soft_acctng_dtl}                             # SOFT_ACCTNG_DTLS
   - {source_expr: "cast(suppress_position_flg as string)", target_column: suppress_position_flg}                 # SUPPRESS_POSITION
   - {source_expr: "cast(suspense_category_cd as string)", target_column: suspense_category_cd}                   # SUSPENSE_CATEGORY
-  - {source_expr: "cast(system_id_delete as string)", target_column: system_id_delete}                           # SYSTEM_ID -> V_SYSTEM_ID (T24 application code, text; the decimal system_id is the ETL column, C10)
+  - {source_expr: "cast(NULL as string)", target_column: system_id_delete}                                       # C10 NULL - sheet V_SYSTEM_ID has no clear gold column (t24_ref still uses the source SYSTEM_ID). Going forward: gold column to confirm
   - {source_expr: "cast(tax_exchange_rate as string)", target_column: tax_exchange_rate}                         # TAX_EXCH_RATE (STMT only)
   - {source_expr: "cast(their_ref_id as string)", target_column: their_ref_id}                                   # THEIR_REF/THEIR_REFERENCE -> V_THEIR_REF
   - {source_expr: "cast(tran_cd as string)", target_column: tran_cd}                                             # TRANSACTION_CODE -> V_TRN_CODE
   - {source_expr: "cast(tran_ref_nbr as string)", target_column: tran_ref_nbr}                                   # STMT_ENTRY_ID/CATEG_ENTRY_ID/SPEC_ENTRY_ID -> V_TRN_REF_NO
   - {source_expr: "cast(user_id as string)", target_column: user_id}                                             # INPUTTER -> V_USER_ID (sheet: not in CATEG_ENTRY)
-  - {source_expr: "cast(tran_mis_2 as string)", target_column: tran_mis_2}                                       # NOT in the sheet - mapped by same name from bronze txn_mis_2 (C12)
-  - {source_expr: "cast(tran_mis_3 as string)", target_column: tran_mis_3}                                       # NOT in the sheet - mapped by same name from bronze txn_mis_3 (C12)
-  - {source_expr: "cast(product_category_ck as string)", target_column: product_category_ck}                     # NOT in the sheet - mapped by same name (C12)
+  - {source_expr: "cast(NULL as string)", target_column: tran_mis_2}                                             # C12 NULL - not in the sheet (bronze has a same-name column; map it only if the sheet owner adds it)
+  - {source_expr: "cast(NULL as string)", target_column: tran_mis_3}                                             # C12 NULL - not in the sheet (bronze has a same-name column; map it only if the sheet owner adds it)
+  - {source_expr: "cast(NULL as string)", target_column: product_category_ck}                                    # C12 NULL - not in the sheet (bronze has a same-name column; map it only if the sheet owner adds it)
   - {source_expr: "cast(NULL as decimal(10,0))", target_column: customer_key}                                    # C5 NULL for now. Going forward: CUSTOMER_KEY (Technical) - dim_customer lookup to confirm
   - {source_expr: "cast(NULL as decimal(19,0))", target_column: dim_customer_sk}                                 # C5 NULL for now. Going forward: dim_customer SK lookup to confirm
   - {source_expr: "DATE '{business_date}'", target_column: bus_dt}                                               # business date; partition
-  - {source_expr: "cast(salary_transfer_company_nm as string)", target_column: salary_transfer_company_nm}       # NOT in the sheet - mapped by meaning from bronze sal_tfr_comp_name (C12)
+  - {source_expr: "cast(NULL as string)", target_column: salary_transfer_company_nm}                             # C12 NULL - not in the sheet (bronze has a same-name column; map it only if the sheet owner adds it)
   - {source_expr: "cast(NULL as string)", target_column: tran_mis}                                               # C12 NULL - not in the sheet, no bronze column. Going forward: source to confirm
-  - {source_expr: "cast(NULL as string)", target_column: commsn_mis}                                            # C12 NULL - not in the sheet, no bronze column. Going forward: source to confirm
+  - {source_expr: "cast(NULL as string)", target_column: commsn_mis}                                             # C12 NULL - not in the sheet, no bronze column. Going forward: source to confirm
 
 target:
   table_path: "dib_gld_core.fct_all_ac_entries"   # gold DDL 25 Dec 2026 (Iceberg, partition bus_dt)
