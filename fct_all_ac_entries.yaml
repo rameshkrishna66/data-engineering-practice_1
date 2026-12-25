@@ -1,0 +1,643 @@
+# =============================================================================
+# FCT_ALL_AC_ENTRIES - DRAFT (25 Dec 2026), from the ODS -> STG (S1099_FCT_ALL_AC_ENTRIES_T24) -> CDR
+#   (FCT_ALL_AC_ENTRIES_T24) mapping sheet (25 Dec). One row per accounting entry: STMT_ENTRY ('S') UNION ALL
+#   CATEG_ENTRY ('C') UNION ALL RE_CONSOL_SPEC_ENTRY ('R'), as the sheet's F_RECORD_TYPE says.
+# GOLD DDL dib_gld_core.fct_all_ac_entries (SHOW CREATE TABLE 25 Dec 2026, 152 cols, Iceberg, partition bus_dt DATE):
+#   names, order and types below = gold DDL. CDR column -> gold column matched by meaning; each line names its sheet column.
+# Bronze (dib_brz_t24): stmt_entry, categ_entry, stmt_entry_narrative (live DDLs 25 Dec - date columns declared DATE ->
+#   read by PATH, like account_balance, to avoid "Expected: date, Found: INT96"); re_consol_spec_entry,
+#   categ_entry_narrative, funds_transfer, account (our DDLs, TIMESTAMP dates -> read as tables).
+# CONFIRM before the first run:
+#   C1 DIFFERENT BUSINESS DATES (user 25 Dec): the source folders do not share business_date. So NO source is limited to
+#      the run's business_date folder:
+#        - entries (S/C/R): ALL folders, kept when to_date(booking_date) = the run date (the sheet's "BOOKING_DATE =
+#          TODAY") -> then the newest version per entry (S stmt_entry_id, C categ_entry_id, R spec_entry_id +
+#          booking_date + lead_company = owner key 16 Dec) by load_dttm, so an entry delivered in two folders counts once
+#        - narratives / funds_transfer / account: ALL folders, newest version per key.
+#      Scans every folder of these tables each run - fine for UAT; for production a folder window can be added.
+#   C2 F_DATES is not in bronze: "TODAY" = the run business date (mis_dt, tran_initiate_dt and the booking filter)
+#   C3 STMT_ENTRY_BANK_SORT_CDE not in bronze -> instrmnt_cd NULL
+#   C3b Interbranch exclusion (sheet, on the PL_CATEGORY and PRODUCT_CATEGORY rows): a row is dropped when pl_category OR
+#      product_category is 12211, 12632, 13866 or 6169
+#   C4 account_branch_cd: ACCOUNT.BRANCH_CODE joined on the entry's account number (ACCOUNT_NO, for R the DEAL_NUMBER)
+#   C5 *_key columns ("Technical"): NULL for now.  C5b FUNDS_TRANSFER columns (cr/dr narrative, override, cr/dr
+#      tran narrative) only for STMT rows (sheet: stmt.TRANS_REF = fund.FUNDS_TRANSFER_ID)
+#   C6 additional_text: "Aggregated value of NARRATIVE" (LISTAGG '/ ' example in the sheet; "Check logic -> Swarnali") ->
+#      STMT / CATEG narratives joined with '/ ' in MV_REF order; RE_CONSOL rows NULL (sheet note unclear)
+#   C7 customer_gl_account_nbr (F_CUST_GL): "PRODUCT_CATEGORY > 10K THEN G ELSE A" -> > 10000 = 'G', else 'A'
+#      (a NULL / non-numeric category gives 'A')
+#   C8 account_entry_serial_nbr: sheet maps STMT_ENTRY_ID / CATEG_ENTRY_ID into gold decimal(10,0) -> T24 ids that are
+#      not numbers or longer than 10 digits become NULL (bronze also has ac_entry_sr_no - say if that one is meant)
+#   C9 prcssng_dt: bronze processing_date is STRING -> cast to timestamp; a value not in a date format becomes NULL
+#   C10 system_id (decimal ETL column) NULL; the sheet's V_SYSTEM_ID (T24 application code, text) -> system_id_delete
+#      (the only text system-id column in the gold DDL); t24_ref uses it as the sheet says
+#   C11 dr_cr_typ_cd: amount 0 -> NULL (sheet gives only negative D / positive C); RE_CONSOL rows NULL (not in the sheet)
+#   C12 not in the sheet: tran_mis_2 / tran_mis_3 / product_category_ck / salary_transfer_company_nm mapped by name from
+#      bronze (txn_mis_2, txn_mis_3, product_category_ck, sal_tfr_comp_name); tran_mis / commsn_mis NULL
+#   Sheet V_FLEX_ACCOUNT_NO: no gold column -> not mapped (ACCOUNT has no flex_account_no either).
+#   Sheet "not available in CATEG_ENTRY" rows are NULL for C rows even where the bronze table has a same-name column.
+#   Personal / card data (customer, account, card_number): count-only checks only.
+#   dry-run first: --conf spark.mdf.dry_run=true
+# =============================================================================
+table_name: "fct_all_ac_entries"
+table_type: "fact"
+
+# SOURCES: NO filter_column on purpose (C1 - folders have different business dates). If a table: read fails with
+#   "Parquet column cannot be converted", switch it to path: + format: "parquet" like the first three.
+sources:
+  - alias: s                                     # STMT_ENTRY - path read (DATE columns in the live DDL)
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/stmt_entry"
+    format: "parquet"
+    where: "to_date(booking_date) = DATE '{business_date}'"      # sheet: BOOKING_DATE = TODAY (C1, C2)
+  - alias: c                                     # CATEG_ENTRY - path read
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/categ_entry"
+    format: "parquet"
+    where: "to_date(booking_date) = DATE '{business_date}'"
+  - alias: r                                     # RE_CONSOL_SPEC_ENTRY
+    table: "dib_brz_t24.re_consol_spec_entry"
+    where: "to_date(booking_date) = DATE '{business_date}'"
+  - alias: n_s                                   # STMT_ENTRY_NARRATIVE - path read
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/stmt_entry_narrative"
+    format: "parquet"
+  - alias: n_c                                   # CATEG_ENTRY_NARRATIVE
+    table: "dib_brz_t24.categ_entry_narrative"
+  - alias: f                                     # FUNDS_TRANSFER
+    table: "dib_brz_t24.funds_transfer"
+  - alias: a                                     # ACCOUNT
+    table: "dib_brz_t24.account"
+
+source_sql: |
+  WITH
+    s1 AS (                                     -- newest version per key across ALL folders read (C1)
+      SELECT * FROM (
+        SELECT x.*, row_number() OVER (PARTITION BY x.stmt_entry_id
+                                       ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn
+        FROM s x) y
+      WHERE _rn = 1),
+    c1 AS (                                     -- newest version per key across ALL folders read (C1)
+      SELECT * FROM (
+        SELECT x.*, row_number() OVER (PARTITION BY x.categ_entry_id
+                                       ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn
+        FROM c x) y
+      WHERE _rn = 1),
+    r1 AS (                                     -- newest version per key across ALL folders read (C1)
+      SELECT * FROM (
+        SELECT x.*, row_number() OVER (PARTITION BY x.spec_entry_id, x.booking_date, x.lead_company
+                                       ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn
+        FROM r x) y
+      WHERE _rn = 1),          -- key given by the source owner 16 Dec
+    sn AS (                                        -- STMT narratives: newest per (stmt_entry_id, mv_ref), joined with '/ ' in MV_REF order (C6)
+      SELECT stmt_entry_id, concat_ws('/ ', transform(array_sort(collect_list(struct(cast(mv_ref as int) AS k, narrative AS v))), z -> z.v)) AS narr
+      FROM (SELECT x.*, row_number() OVER (PARTITION BY x.stmt_entry_id, x.mv_ref
+                                           ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn FROM n_s x) y
+      WHERE _rn = 1 GROUP BY stmt_entry_id),
+    cn AS (                                        -- CATEG narratives: same rule
+      SELECT categ_entry_id, concat_ws('/ ', transform(array_sort(collect_list(struct(cast(mv_ref as int) AS k, narrative AS v))), z -> z.v)) AS narr
+      FROM (SELECT x.*, row_number() OVER (PARTITION BY x.categ_entry_id, x.mv_ref
+                                           ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn FROM n_c x) y
+      WHERE _rn = 1 GROUP BY categ_entry_id),
+    ft AS (                                        -- newest FUNDS_TRANSFER version per id (C5b)
+      SELECT funds_transfer_id, cdt_narrative, dbt_narrative, override, cr_txn_narrative, dr_txn_narrative FROM (
+        SELECT x.funds_transfer_id, x.cdt_narrative, x.dbt_narrative, x.override, x.cr_txn_narrative, x.dr_txn_narrative,
+               row_number() OVER (PARTITION BY x.funds_transfer_id
+                                  ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn
+        FROM f x) y
+      WHERE _rn = 1),
+    acc AS (                                       -- newest ACCOUNT version per account_no (C4)
+      SELECT account_no, branch_code FROM (
+        SELECT x.account_no, x.branch_code,
+               row_number() OVER (PARTITION BY x.account_no
+                                  ORDER BY x.load_dttm DESC NULLS LAST, x.load_date DESC NULLS LAST) AS _rn
+        FROM a x) y
+      WHERE _rn = 1),
+    u AS (
+      SELECT                                       -- STMT_ENTRY rows ('S')
+        cast(s.authoriser as string) AS auth_id,
+        cast(s.creation_time_dl as timestamp) AS create_ts,
+        cast(s.crf_mat_date as string) AS crf_maturity_dt,
+        cast(s.dd_mandt_date as timestamp) AS dd_mandt_dt,
+        cast(s.pos_exp_date as timestamp) AS pos_expiry_dt,
+        cast(cast(s.processing_date as timestamp) as timestamp) AS prcssng_dt,
+        cast(s.repymnt_date as timestamp) AS repayment_dt,
+        cast(s.stmt1_date as timestamp) AS stmt_1_dt,
+        cast(s.suspense_value_date as timestamp) AS suspense_value_dt,
+        cast(s.trade_date as timestamp) AS trade_dt,
+        cast(s.accounting_date as timestamp) AS tran_dt,
+        cast(s.value_date as timestamp) AS value_dt,
+        cast(CASE WHEN cast(s.product_category as int) > 10000 THEN 'G' ELSE 'A' END as string) AS customer_gl_account_nbr,
+        cast('S' as string) AS record_typ_cd,
+        cast(s.amt_deal_ccy as decimal(38,10)) AS deal_amt,
+        cast(s.booked_balance_audit as decimal(38,10)) AS audit_booked_balance_amt,
+        cast(s.contract_int_rate as decimal(38,10)) AS contract_intrst_rate,
+        cast(s.deal_exch_rate as decimal(38,10)) AS deal_exchange_rate,
+        cast(s.exchange_rate as decimal(38,10)) AS exchange_rate,
+        cast(s.amount_fcy as decimal(38,10)) AS fcy_amt,
+        cast(s.interest_rate as decimal(38,10)) AS intrst_rate,
+        cast(s.amount_lcy as decimal(38,10)) AS amt_lcy_cd,
+        cast(s.orig_amt_lcy as decimal(38,10)) AS original_amt_lcy_cd,
+        cast(s.orig_local_equiv as decimal(38,10)) AS original_equiv_amt_lcy_cd,
+        cast(s.original_amt as decimal(38,10)) AS original_amt,
+        cast(s.original_exch_rate as decimal(38,10)) AS original_exchange_rate,
+        cast(s.outstanding_bal as decimal(38,10)) AS outstanding_balance,
+        cast(s.aa_item_ref as string) AS aa_item_ref,
+        cast(s.aa_suspense_ref as string) AS aa_suspense_ref,
+        cast(s.currency as string) AS account_curr_cd,
+        cast(s.stmt_entry_id as decimal(10,0)) AS account_entry_serial_nbr,
+        cast(s.account_no as string) AS account_nbr,
+        cast(sn.narr as string) AS additional_text,
+        cast(s.balance_type as string) AS balance_typ_cd,
+        cast('U' as string) AS balance_upd_flg,
+        cast(CASE WHEN s.de_upload_id LIKE 'UPLD%' THEN s.de_upload_id ELSE NULL END as string) AS batch_nbr,
+        cast(s.company_code as string) AS branch_cd,
+        cast(s.card_number as string) AS card_nbr,
+        cast(ft.cdt_narrative as string) AS cr_narrative,
+        cast(s.channel_code as string) AS channel_cd,
+        cast(s.chq_coll_id as string) AS cheque_collection_id,
+        cast(s.chq_type as string) AS cheque_typ_cd,
+        cast(s.consol_key as string) AS cnsldtn_key,
+        cast(s.contract_bal_id as string) AS contract_cd,
+        cast(s.contract_int_key as string) AS contract_internal_key,
+        cast(s.counterparty as string) AS counterparty,
+        cast(CASE WHEN s.amount_lcy > 0 THEN ft.cr_txn_narrative ELSE NULL END as string) AS cr_tran_narrative,
+        cast(s.crf_currency as string) AS crf_curr_cd,
+        cast(s.crf_prod_cat as string) AS crf_product_category_cd,
+        cast(s.crf_txn_code as string) AS crf_tran_cd,
+        cast(s.crf_type as string) AS crf_typ_cd,
+        cast(s.curr_no as string) AS curr_nbr,
+        cast(s.currency_market as string) AS curr_market,
+        cast(s.cus_pl_account as string) AS customer_profit_loss_account,
+        cast(s.customer_id as string) AS customer_cd,
+        cast(s.cycle_forward as string) AS cycle_forward,
+        cast(ft.dbt_narrative as string) AS dr_narrative,
+        cast(s.dd_item_ref as string) AS dd_item_ref_nbr,
+        cast(s.dd_mandt_ref as string) AS dd_mandate_ref_nbr,
+        cast(s.deal_ccy as string) AS deal_curr_cd,
+        cast(s.dealer_desk as string) AS dealer_desk,
+        cast(s.department_code as string) AS dept_cd,
+        cast(s.do_credit_check as string) AS do_cr_check_flg,
+        cast(CASE WHEN s.amount_lcy <= 0 THEN ft.dr_txn_narrative ELSE NULL END as string) AS dr_tran_narrative,
+        cast(s.draft_payee_name as string) AS draft_payee_nm,
+        cast(s.drawn_account as string) AS drawn_account_nbr,
+        cast(CASE WHEN s.amount_lcy < 0 THEN 'D' WHEN s.amount_lcy > 0 THEN 'C' END as string) AS dr_cr_typ_cd,
+        cast(s.egl_code as string) AS egl_cd,
+        cast(CASE WHEN s.record_status = 'REVE' THEN 'REVR' ELSE NULL END as string) AS event_cd,
+        cast(s.exposure_date as timestamp) AS expsr_dt,
+        cast(s.trans_ref as string) AS ext_ref_nbr,
+        cast(s.liquidation_mode as string) AS liquidation_mode,
+        cast(s.mask_narrative as string) AS mask_narrative,
+        cast(s.mask_print as string) AS mask_print,
+        cast(s.master_account as string) AS master_account_nbr,
+        cast(s.account_ofcr as string) AS mis_cd,
+        cast(s.negotiated_ref_num as string) AS ngtd_ref_nbr,
+        cast(s.net_param as string) AS network_parameter,
+        cast(s.orig_ccy_market as string) AS original_curr_market,
+        cast(s.original_acct as string) AS original_account_nbr,
+        cast(s.original_ccy as string) AS original_curr_cd,
+        cast(s.original_vd as timestamp) AS original_value_dt,
+        cast(ft.override as string) AS override_flg,
+        cast(s.pl_category as string) AS profit_loss_category_cd,
+        cast(s.pm_type as string) AS payment_method_typ_cd,
+        cast(s.position_type as string) AS position_typ_cd,
+        cast(s.posting_type as string) AS posting_typ_cd,
+        cast(s.process_forward as string) AS prcss_forward_flg,
+        cast('N' as string) AS product_accrual_flg,
+        cast(s.product_category as string) AS product_category_cd,
+        cast(s.rc_detail_id as string) AS rc_dtl_id,
+        cast(s.record_status as string) AS record_status_cd,
+        cast(s.account_no as string) AS rel_account_nbr,
+        cast(s.customer_id as string) AS rel_customer_id,
+        cast(s.our_ref as string) AS rel_ref_id,
+        cast(s.reserved_11 as string) AS reserved_11,
+        cast(s.reserved_12 as string) AS reserved_12,
+        cast(s.reversal_marker as string) AS reversal_marker_flg,
+        cast(s.soft_acctng_dtls as string) AS soft_acctng_dtl,
+        cast(s.suppress_position as string) AS suppress_position_flg,
+        cast(s.suspense_category as string) AS suspense_category_cd,
+        cast(s.system_id as string) AS system_id_delete,
+        cast(s.tax_exch_rate as string) AS tax_exchange_rate,
+        cast(s.their_ref as string) AS their_ref_id,
+        cast(s.transaction_code as string) AS tran_cd,
+        cast(s.stmt_entry_id as string) AS tran_ref_nbr,
+        cast(s.inputter as string) AS user_id,
+        cast(s.txn_mis_2 as string) AS tran_mis_2,
+        cast(s.txn_mis_3 as string) AS tran_mis_3,
+        cast(s.product_category_ck as string) AS product_category_ck,
+        cast(s.sal_tfr_comp_name as string) AS salary_transfer_company_nm
+      FROM s1 s
+      LEFT JOIN sn ON s.stmt_entry_id = sn.stmt_entry_id
+      LEFT JOIN ft ON s.trans_ref = ft.funds_transfer_id     -- sheet: stmt.TRANS_REF = fund.FUNDS_TRANSFER_ID
+      WHERE coalesce(cast(s.pl_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
+        AND coalesce(cast(s.product_category as string), '') NOT IN ('12211', '12632', '13866', '6169')     -- C3b Interbranch entries excluded
+      UNION ALL
+      SELECT                                       -- CATEG_ENTRY rows ('C')
+        cast(c.authoriser as string) AS auth_id,
+        cast(NULL as timestamp) AS create_ts,
+        cast(c.crf_mat_date as string) AS crf_maturity_dt,
+        cast(NULL as timestamp) AS dd_mandt_dt,
+        cast(NULL as timestamp) AS pos_expiry_dt,
+        cast(cast(c.processing_date as timestamp) as timestamp) AS prcssng_dt,
+        cast(c.repayment_date as timestamp) AS repayment_dt,
+        cast(NULL as timestamp) AS stmt_1_dt,
+        cast(c.suspense_value_date as timestamp) AS suspense_value_dt,
+        cast(NULL as timestamp) AS trade_dt,
+        cast(c.accounting_date as timestamp) AS tran_dt,
+        cast(c.value_date as timestamp) AS value_dt,
+        cast(CASE WHEN cast(c.product_category as int) > 10000 THEN 'G' ELSE 'A' END as string) AS customer_gl_account_nbr,
+        cast('C' as string) AS record_typ_cd,
+        cast(NULL as decimal(38,10)) AS deal_amt,
+        cast(NULL as decimal(38,10)) AS audit_booked_balance_amt,
+        cast(c.contract_int_rate as decimal(38,10)) AS contract_intrst_rate,
+        cast(NULL as decimal(38,10)) AS deal_exchange_rate,
+        cast(c.exchange_rate as decimal(38,10)) AS exchange_rate,
+        cast(c.amount_fcy as decimal(38,10)) AS fcy_amt,
+        cast(NULL as decimal(38,10)) AS intrst_rate,
+        cast(c.amount_lcy as decimal(38,10)) AS amt_lcy_cd,
+        cast(NULL as decimal(38,10)) AS original_amt_lcy_cd,
+        cast(c.orig_local_equiv as decimal(38,10)) AS original_equiv_amt_lcy_cd,
+        cast(c.original_amount as decimal(38,10)) AS original_amt,
+        cast(c.original_exch_rate as decimal(38,10)) AS original_exchange_rate,
+        cast(c.outstanding_bal as decimal(38,10)) AS outstanding_balance,
+        cast(NULL as string) AS aa_item_ref,
+        cast(NULL as string) AS aa_suspense_ref,
+        cast(c.currency as string) AS account_curr_cd,
+        cast(c.categ_entry_id as decimal(10,0)) AS account_entry_serial_nbr,
+        cast(c.account_no as string) AS account_nbr,
+        cast(cn.narr as string) AS additional_text,
+        cast(NULL as string) AS balance_typ_cd,
+        cast('U' as string) AS balance_upd_flg,
+        cast(CASE WHEN c.de_upload_id LIKE 'UPLD%' THEN c.de_upload_id ELSE NULL END as string) AS batch_nbr,
+        cast(c.company_code as string) AS branch_cd,
+        cast(NULL as string) AS card_nbr,
+        cast(NULL as string) AS cr_narrative,
+        cast(c.channel_code as string) AS channel_cd,
+        cast(NULL as string) AS cheque_collection_id,
+        cast(NULL as string) AS cheque_typ_cd,
+        cast(c.consol_key as string) AS cnsldtn_key,
+        cast(NULL as string) AS contract_cd,
+        cast(c.contract_int_key as string) AS contract_internal_key,
+        cast(c.counterparty as string) AS counterparty,
+        cast(NULL as string) AS cr_tran_narrative,
+        cast(c.crf_currency as string) AS crf_curr_cd,
+        cast(c.crf_prod_cat as string) AS crf_product_category_cd,
+        cast(c.crf_txn_code as string) AS crf_tran_cd,
+        cast(c.crf_type as string) AS crf_typ_cd,
+        cast(c.curr_no as string) AS curr_nbr,
+        cast(c.currency_market as string) AS curr_market,
+        cast(c.cus_pl_account as string) AS customer_profit_loss_account,
+        cast(c.customer_id as string) AS customer_cd,
+        cast(c.cycle_forward as string) AS cycle_forward,
+        cast(NULL as string) AS dr_narrative,
+        cast(NULL as string) AS dd_item_ref_nbr,
+        cast(NULL as string) AS dd_mandate_ref_nbr,
+        cast(NULL as string) AS deal_curr_cd,
+        cast(c.dealer_desk as string) AS dealer_desk,
+        cast(c.department_code as string) AS dept_cd,
+        cast(NULL as string) AS do_cr_check_flg,
+        cast(NULL as string) AS dr_tran_narrative,
+        cast(NULL as string) AS draft_payee_nm,
+        cast(NULL as string) AS drawn_account_nbr,
+        cast(CASE WHEN c.amount_lcy < 0 THEN 'D' WHEN c.amount_lcy > 0 THEN 'C' END as string) AS dr_cr_typ_cd,
+        cast(c.egl_code as string) AS egl_cd,
+        cast(NULL as string) AS event_cd,
+        cast(c.exposure_date as timestamp) AS expsr_dt,
+        cast(c.trans_reference as string) AS ext_ref_nbr,
+        cast(c.liquidation_mode as string) AS liquidation_mode,
+        cast(NULL as string) AS mask_narrative,
+        cast(NULL as string) AS mask_print,
+        cast(NULL as string) AS master_account_nbr,
+        cast(c.account_officer as string) AS mis_cd,
+        cast(c.negotiated_ref_num as string) AS ngtd_ref_nbr,
+        cast(c.net_param as string) AS network_parameter,
+        cast(NULL as string) AS original_curr_market,
+        cast(NULL as string) AS original_account_nbr,
+        cast(c.original_ccy as string) AS original_curr_cd,
+        cast(NULL as timestamp) AS original_value_dt,
+        cast(NULL as string) AS override_flg,
+        cast(c.pl_category as string) AS profit_loss_category_cd,
+        cast(c.pm_type as string) AS payment_method_typ_cd,
+        cast(c.position_type as string) AS position_typ_cd,
+        cast(NULL as string) AS posting_typ_cd,
+        cast(NULL as string) AS prcss_forward_flg,
+        cast('N' as string) AS product_accrual_flg,
+        cast(c.product_category as string) AS product_category_cd,
+        cast(NULL as string) AS rc_dtl_id,
+        cast(c.record_status as string) AS record_status_cd,
+        cast(c.our_reference as string) AS rel_account_nbr,
+        cast(c.customer_id as string) AS rel_customer_id,
+        cast(c.our_reference as string) AS rel_ref_id,
+        cast(NULL as string) AS reserved_11,
+        cast(NULL as string) AS reserved_12,
+        cast(c.reversal_marker as string) AS reversal_marker_flg,
+        cast(c.soft_acctng_dtls as string) AS soft_acctng_dtl,
+        cast(c.suppress_position as string) AS suppress_position_flg,
+        cast(c.suspense_category as string) AS suspense_category_cd,
+        cast(c.system_id as string) AS system_id_delete,
+        cast(NULL as string) AS tax_exchange_rate,
+        cast(c.their_reference as string) AS their_ref_id,
+        cast(c.transaction_code as string) AS tran_cd,
+        cast(c.categ_entry_id as string) AS tran_ref_nbr,
+        cast(NULL as string) AS user_id,
+        cast(NULL as string) AS tran_mis_2,
+        cast(NULL as string) AS tran_mis_3,
+        cast(NULL as string) AS product_category_ck,
+        cast(NULL as string) AS salary_transfer_company_nm
+      FROM c1 c
+      LEFT JOIN cn ON c.categ_entry_id = cn.categ_entry_id
+      WHERE coalesce(cast(c.pl_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
+        AND coalesce(cast(c.product_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
+      UNION ALL
+      SELECT                                       -- RE_CONSOL_SPEC_ENTRY rows ('R')
+        cast(r.authoriser as string) AS auth_id,
+        cast(NULL as timestamp) AS create_ts,
+        cast(NULL as string) AS crf_maturity_dt,
+        cast(NULL as timestamp) AS dd_mandt_dt,
+        cast(NULL as timestamp) AS pos_expiry_dt,
+        cast(NULL as timestamp) AS prcssng_dt,
+        cast(NULL as timestamp) AS repayment_dt,
+        cast(NULL as timestamp) AS stmt_1_dt,
+        cast(NULL as timestamp) AS suspense_value_dt,
+        cast(NULL as timestamp) AS trade_dt,
+        cast(NULL as timestamp) AS tran_dt,
+        cast(r.value_date as timestamp) AS value_dt,
+        cast(CASE WHEN cast(r.product_category as int) > 10000 THEN 'G' ELSE 'A' END as string) AS customer_gl_account_nbr,
+        cast('R' as string) AS record_typ_cd,
+        cast(NULL as decimal(38,10)) AS deal_amt,
+        cast(NULL as decimal(38,10)) AS audit_booked_balance_amt,
+        cast(NULL as decimal(38,10)) AS contract_intrst_rate,
+        cast(NULL as decimal(38,10)) AS deal_exchange_rate,
+        cast(r.exchange_rate as decimal(38,10)) AS exchange_rate,
+        cast(r.amount_fcy as decimal(38,10)) AS fcy_amt,
+        cast(NULL as decimal(38,10)) AS intrst_rate,
+        cast(r.amount_lcy as decimal(38,10)) AS amt_lcy_cd,
+        cast(NULL as decimal(38,10)) AS original_amt_lcy_cd,
+        cast(NULL as decimal(38,10)) AS original_equiv_amt_lcy_cd,
+        cast(NULL as decimal(38,10)) AS original_amt,
+        cast(NULL as decimal(38,10)) AS original_exchange_rate,
+        cast(NULL as decimal(38,10)) AS outstanding_balance,
+        cast(NULL as string) AS aa_item_ref,
+        cast(NULL as string) AS aa_suspense_ref,
+        cast(r.currency as string) AS account_curr_cd,
+        cast(NULL as decimal(10,0)) AS account_entry_serial_nbr,
+        cast(r.deal_number as string) AS account_nbr,
+        cast(NULL as string) AS additional_text,
+        cast(NULL as string) AS balance_typ_cd,
+        cast('U' as string) AS balance_upd_flg,
+        cast(CASE WHEN r.de_upload_id LIKE 'UPLD%' THEN r.de_upload_id ELSE NULL END as string) AS batch_nbr,
+        cast(r.branch_code as string) AS branch_cd,
+        cast(NULL as string) AS card_nbr,
+        cast(NULL as string) AS cr_narrative,
+        cast(r.channel_code as string) AS channel_cd,
+        cast(NULL as string) AS cheque_collection_id,
+        cast(r.chq_type as string) AS cheque_typ_cd,
+        cast(r.consol_key_type as string) AS cnsldtn_key,
+        cast(NULL as string) AS contract_cd,
+        cast(NULL as string) AS contract_internal_key,
+        cast(NULL as string) AS counterparty,
+        cast(NULL as string) AS cr_tran_narrative,
+        cast(NULL as string) AS crf_curr_cd,
+        cast(NULL as string) AS crf_product_category_cd,
+        cast(NULL as string) AS crf_tran_cd,
+        cast(NULL as string) AS crf_typ_cd,
+        cast(r.curr_no as string) AS curr_nbr,
+        cast(r.currency_market as string) AS curr_market,
+        cast(NULL as string) AS customer_profit_loss_account,
+        cast(r.customer_id as string) AS customer_cd,
+        cast(NULL as string) AS cycle_forward,
+        cast(NULL as string) AS dr_narrative,
+        cast(NULL as string) AS dd_item_ref_nbr,
+        cast(NULL as string) AS dd_mandate_ref_nbr,
+        cast(NULL as string) AS deal_curr_cd,
+        cast(NULL as string) AS dealer_desk,
+        cast(r.department_code as string) AS dept_cd,
+        cast(NULL as string) AS do_cr_check_flg,
+        cast(NULL as string) AS dr_tran_narrative,
+        cast(NULL as string) AS draft_payee_nm,
+        cast(NULL as string) AS drawn_account_nbr,
+        cast(NULL as string) AS dr_cr_typ_cd,
+        cast(r.egl_code as string) AS egl_cd,
+        cast(CASE WHEN r.record_status = 'REVE' THEN 'REVR' ELSE NULL END as string) AS event_cd,
+        cast(r.exposure_date as timestamp) AS expsr_dt,
+        cast(r.trans_reference as string) AS ext_ref_nbr,
+        cast(NULL as string) AS liquidation_mode,
+        cast(NULL as string) AS mask_narrative,
+        cast(NULL as string) AS mask_print,
+        cast(NULL as string) AS master_account_nbr,
+        cast(r.account_officer as string) AS mis_cd,
+        cast(r.negotiated_ref_num as string) AS ngtd_ref_nbr,
+        cast(NULL as string) AS network_parameter,
+        cast(NULL as string) AS original_curr_market,
+        cast(NULL as string) AS original_account_nbr,
+        cast(NULL as string) AS original_curr_cd,
+        cast(NULL as timestamp) AS original_value_dt,
+        cast(NULL as string) AS override_flg,
+        cast(r.pl_category as string) AS profit_loss_category_cd,
+        cast(NULL as string) AS payment_method_typ_cd,
+        cast(r.position_type as string) AS position_typ_cd,
+        cast(NULL as string) AS posting_typ_cd,
+        cast(NULL as string) AS prcss_forward_flg,
+        cast('N' as string) AS product_accrual_flg,
+        cast(r.product_category as string) AS product_category_cd,
+        cast(NULL as string) AS rc_dtl_id,
+        cast(r.record_status as string) AS record_status_cd,
+        cast(NULL as string) AS rel_account_nbr,
+        cast(NULL as string) AS rel_customer_id,
+        cast(r.our_reference as string) AS rel_ref_id,
+        cast(NULL as string) AS reserved_11,
+        cast(NULL as string) AS reserved_12,
+        cast(r.reversal_marker as string) AS reversal_marker_flg,
+        cast(NULL as string) AS soft_acctng_dtl,
+        cast(NULL as string) AS suppress_position_flg,
+        cast(NULL as string) AS suspense_category_cd,
+        cast(r.system_id as string) AS system_id_delete,
+        cast(NULL as string) AS tax_exchange_rate,
+        cast(NULL as string) AS their_ref_id,
+        cast(r.transaction_code as string) AS tran_cd,
+        cast(r.spec_entry_id as string) AS tran_ref_nbr,
+        cast(NULL as string) AS user_id,
+        cast(r.txn_mis_2 as string) AS tran_mis_2,
+        cast(r.txn_mis_3 as string) AS tran_mis_3,
+        cast(r.product_category_ck as string) AS product_category_ck,
+        cast(NULL as string) AS salary_transfer_company_nm
+      FROM r1 r
+      WHERE coalesce(cast(r.pl_category as string), '') NOT IN ('12211', '12632', '13866', '6169')
+        AND coalesce(cast(r.product_category as string), '') NOT IN ('12211', '12632', '13866', '6169'))
+  SELECT u.*,
+         acc.branch_code AS account_branch_cd,     -- ACCOUNT.BRANCH_CODE on ACCOUNT_NO -> V_AC_BRANCH
+         CASE                                      -- T24_REFERENCE exactly as the sheet
+           WHEN u.system_id_delete = 'FT'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'AAAA' THEN u.ext_ref_nbr
+           WHEN u.system_id_delete = 'TT'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'PP'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'IS'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'AC'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'AA'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'CQ'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'PS'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'RV'   THEN u.rel_ref_id
+           WHEN u.system_id_delete = 'CSM'  THEN u.their_ref_id
+           WHEN u.system_id_delete = 'DC'   THEN u.ext_ref_nbr
+           ELSE ''
+         END AS t24_ref
+  FROM u
+  LEFT JOIN acc ON u.account_nbr = acc.account_no
+
+column_mappings:                                 # same order as the gold DDL
+  - {source_expr: "cast(NULL as decimal(19,0))", target_column: fct_all_ac_entries_sk}                           # SK NULL (D-16)
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: accounts_key}                                    # C5 NULL for now. Going forward: ACCOUNTS_KEY (Technical) - dim_accounts lookup to confirm
+  - {source_expr: "cast(auth_id as string)", target_column: auth_id}                                             # AUTHORISER -> AUTH_ID
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: branch_key}                                      # C5 NULL for now. Going forward: BRANCH_KEY (Technical) - dim_branch lookup to confirm
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: contracts_key}                                   # C5 NULL for now. Going forward: CONTRACTS_KEY (Technical) - dim_contract lookup to confirm
+  - {source_expr: "cast(create_ts as timestamp)", target_column: create_ts}                                      # STMT CREATION_TIME_DL -> D_CREATION_TIME_DL (sheet: STMT_ENTRY only)
+  - {source_expr: "cast(crf_maturity_dt as string)", target_column: crf_maturity_dt}                             # CRF_MAT_DT/CRF_MAT_DATE -> D_CRF_MAT_DT (gold STRING)
+  - {source_expr: "cast(dd_mandt_dt as timestamp)", target_column: dd_mandt_dt}                                  # DD_MANDT_DT -> D_DD_MANDT_DT (STMT only)
+  - {source_expr: "cast(DATE '{business_date}' as timestamp)", target_column: mis_dt}                            # BOOKING_DATE = DISTINCT TODAY FROM F_DATES -> D_MIS_DATE: F_DATES not in bronze -> the run business date (C2)
+  - {source_expr: "cast(pos_expiry_dt as timestamp)", target_column: pos_expiry_dt}                              # POS_EXP_DT -> D_POS_EXP_DT (STMT only)
+  - {source_expr: "cast(prcssng_dt as timestamp)", target_column: prcssng_dt}                                    # PROCESSING_DT/PROCESSING_DATE -> D_PROCESSING_DT (bronze STRING -> timestamp, C9)
+  - {source_expr: "cast(repayment_dt as timestamp)", target_column: repayment_dt}                                # REPYMNT_DT/REPAYMENT_DATE -> D_REPYMNT_DT
+  - {source_expr: "cast(stmt_1_dt as timestamp)", target_column: stmt_1_dt}                                      # STMT1_DT -> D_STMT1_DT (STMT only)
+  - {source_expr: "cast(suspense_value_dt as timestamp)", target_column: suspense_value_dt}                      # SUSPENSE_VALUE_DT -> D_SUSPENSE_VALUE_DT
+  - {source_expr: "cast(trade_dt as timestamp)", target_column: trade_dt}                                        # TRADE_DT -> D_TRADE_DT (STMT only)
+  - {source_expr: "cast(tran_dt as timestamp)", target_column: tran_dt}                                          # ACCOUNTING_DT/ACCOUNTING_DATE -> D_TRN_DT
+  - {source_expr: "cast(DATE '{business_date}' as timestamp)", target_column: tran_initiate_dt}                  # BOOKING_DATE = DISTINCT TODAY FROM F_DATES -> D_TXN_INIT_DATE: the run business date (C2)
+  - {source_expr: "cast(value_dt as timestamp)", target_column: value_dt}                                        # VALUE_DT/VALUE_DATE -> D_VALUE_DT
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: dt_key}                                          # NULL - sheet "Drop" (DATE_KEY). Going forward: stays NULL unless re-mapped
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: event_key}                                       # C5 NULL for now. Going forward: EVENT_KEY (Technical) - lookup to confirm
+  - {source_expr: "cast(customer_gl_account_nbr as string)", target_column: customer_gl_account_nbr}             # F_CUST_GL: sheet "PRODUCT_CATEGORY WHEN > 10K THEN G ELSE A" (C7)
+  - {source_expr: "cast(NULL as string)", target_column: gl_mis_upd}                                             # NULL - sheet "Default to NULL" (F_GLMIS_UPDATE)
+  - {source_expr: "cast(NULL as string)", target_column: gl_mis_value_upd}                                       # NULL - sheet "Default to NULL" (F_GLMIS_VAL_UPD)
+  - {source_expr: "cast(record_typ_cd as string)", target_column: record_typ_cd}                                 # F_RECORD_TYPE: sheet static values S = STMT_ENTRY, C = CATEG_ENTRY, R = RE_CONSOL_SPEC_ENTRY
+  - {source_expr: "cast('1' as string)", target_column: flg}                                                     # 1 active / 0 closed / -1 deleted
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: gl_key}                                          # NULL - sheet "Drop" (GL_KEY). Going forward: stays NULL unless re-mapped
+  - {source_expr: "cast(regexp_replace('{business_date}', '-', '') as decimal(10,0))", target_column: ins_batch_nbr}   # yyyymmdd
+  - {source_expr: "current_timestamp()", target_column: ins_ts}                                                  # run time
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: mis_key}                                         # C5 NULL for now. Going forward: MIS_KEY (Technical) - dim_mis lookup to confirm
+  - {source_expr: "cast(deal_amt as decimal(38,10))", target_column: deal_amt}                                   # AMT_DEAL_CCY -> N_AMT_DEAL_CCY (STMT only)
+  - {source_expr: "cast(audit_booked_balance_amt as decimal(38,10))", target_column: audit_booked_balance_amt}   # BOOKED_BALANCE_AUDIT (STMT only)
+  - {source_expr: "cast(contract_intrst_rate as decimal(38,10))", target_column: contract_intrst_rate}           # CONTRACT_INT_RATE
+  - {source_expr: "cast(deal_exchange_rate as decimal(38,10))", target_column: deal_exchange_rate}               # DEAL_EXCH_RATE (STMT only)
+  - {source_expr: "cast(NULL as string)", target_column: event_serial_nbr}                                       # NULL - sheet "Hold. Default to NULL for now" (N_EVENT_SR_NO)
+  - {source_expr: "cast(exchange_rate as decimal(38,10))", target_column: exchange_rate}                         # EXCHANGE_RATE -> N_EXCH_RATE
+  - {source_expr: "cast(fcy_amt as decimal(38,10))", target_column: fcy_amt}                                     # AMT_FCY/AMOUNT_FCY -> N_FCY_AMOUNT
+  - {source_expr: "cast(intrst_rate as decimal(38,10))", target_column: intrst_rate}                             # INTEREST_RATE (STMT only)
+  - {source_expr: "cast(amt_lcy_cd as decimal(38,10))", target_column: amt_lcy_cd}                               # AMT_LCY/AMOUNT_LCY -> N_LCY_AMOUNT
+  - {source_expr: "cast(original_amt_lcy_cd as decimal(38,10))", target_column: original_amt_lcy_cd}             # ORIG_AMT_LCY (STMT only)
+  - {source_expr: "cast(original_equiv_amt_lcy_cd as decimal(38,10))", target_column: original_equiv_amt_lcy_cd}   # ORIG_LOCAL_EQUIV (sheet: STMT/CATEG)
+  - {source_expr: "cast(original_amt as decimal(38,10))", target_column: original_amt}                           # ORIGINAL_AMT/ORIGINAL_AMOUNT
+  - {source_expr: "cast(original_exchange_rate as decimal(38,10))", target_column: original_exchange_rate}       # ORIGINAL_EXCH_RATE
+  - {source_expr: "cast(outstanding_balance as decimal(38,10))", target_column: outstanding_balance}             # OUTSTANDING_BAL
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: period_cd_key}                                   # NULL - sheet "Drop" (PERIOD_CODE_KEY)
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: product_key}                                     # C5 NULL for now. Going forward: PRODUCT_KEY (Technical) - dim_product lookup to confirm
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: system_id}                                       # C10 NULL for now. Going forward: T24 source-system id (Technical SYSTEM_ID) - value to confirm
+  - {source_expr: "cast(t24_ref as string)", target_column: t24_ref}                                             # T24_REFERENCE: sheet rule on V_SYSTEM_ID (see source_sql)
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: tran_cd_key}                                     # C5 NULL for now. Going forward: TRANSACTION_CODE_KEY (Technical) - lookup to confirm
+  - {source_expr: "cast(aa_item_ref as string)", target_column: aa_item_ref}                                     # AA_ITEM_REF (sheet: STMT only)
+  - {source_expr: "cast(aa_suspense_ref as string)", target_column: aa_suspense_ref}                             # AA_SUSPENSE_REF (STMT only)
+  - {source_expr: "cast(account_branch_cd as string)", target_column: account_branch_cd}                         # ACCOUNT.BRANCH_CODE joined on ACCOUNT_NO -> V_AC_BRANCH (see source_sql, C4)
+  - {source_expr: "cast(account_curr_cd as string)", target_column: account_curr_cd}                             # CURRENCY -> V_AC_CCY
+  - {source_expr: "cast(account_entry_serial_nbr as decimal(10,0))", target_column: account_entry_serial_nbr}    # STMT_ENTRY_ID/CATEG_ENTRY_ID -> V_AC_ENTRY_SR_NO (gold decimal(10,0): a non-numeric / longer id becomes NULL, C8)
+  - {source_expr: "cast(account_nbr as string)", target_column: account_nbr}                                     # ACCOUNT_NO/DEAL_NUMBER -> V_ACC_NO
+  - {source_expr: "cast(additional_text as string)", target_column: additional_text}                             # NARRATIVE of STMT_/CATEG_ENTRY_NARRATIVE combined with "/ " in MV_REF order -> V_ADD_TEXT (C6)
+  - {source_expr: "cast(NULL as string)", target_column: anti_money_laundering_exception}                        # NULL - sheet "Default to NULL" (V_AML_EXCEPTION)
+  - {source_expr: "cast(NULL as decimal(38,10))", target_column: tag_amt}                                        # NULL - sheet "Default to NULL" (V_AMOUNT_TAG)
+  - {source_expr: "cast(balance_typ_cd as string)", target_column: balance_typ_cd}                               # BALANCE_TYPE (STMT only)
+  - {source_expr: "cast(balance_upd_flg as string)", target_column: balance_upd_flg}                             # V_BALANCE_UPD: sheet "Default to U"
+  - {source_expr: "cast(batch_nbr as string)", target_column: batch_nbr}                                         # V_BATCH_NUMBER: sheet "DE_UPLOAD_ID LIKE UPLD% THEN DE_UPLOAD_ID ELSE NULL"
+  - {source_expr: "cast(branch_cd as string)", target_column: branch_cd}                                         # COMPANY_CODE/BRANCH_CODE -> V_BRANCH_CODE
+  - {source_expr: "cast(card_nbr as string)", target_column: card_nbr}                                           # CARD_NUMBER (STMT only) - card data: count-only checks
+  - {source_expr: "cast(NULL as string)", target_column: category_cd}                                            # NULL - sheet "Hold. Default to NULL for now" (V_CATEGORY)
+  - {source_expr: "cast(cr_narrative as string)", target_column: cr_narrative}                                   # FUNDS_TRANSFER.CDT_NARRATIVE on stmt.TRANS_REF = FUNDS_TRANSFER_ID -> V_CDT_NARRATIVE (C5b)
+  - {source_expr: "cast(channel_cd as string)", target_column: channel_cd}                                       # CHANNEL_CODE
+  - {source_expr: "cast(cheque_collection_id as string)", target_column: cheque_collection_id}                   # CHQ_COLL_ID (STMT only)
+  - {source_expr: "cast(cheque_typ_cd as string)", target_column: cheque_typ_cd}                                 # CHQ_TYPE (STMT / RE_CONSOL)
+  - {source_expr: "cast(cnsldtn_key as string)", target_column: cnsldtn_key}                                     # CONSOL_KEY/CONSOL_KEY_TYPE -> V_CONSOL_KEY
+  - {source_expr: "cast(contract_cd as string)", target_column: contract_cd}                                     # STMT CONTRACT_BAL_ID -> V_CONTRACT_CODE (sheet: not in CATEG_ENTRY)
+  - {source_expr: "cast(contract_internal_key as string)", target_column: contract_internal_key}                 # CONTRACT_INT_KEY
+  - {source_expr: "cast(counterparty as string)", target_column: counterparty}                                   # COUNTERPARTY
+  - {source_expr: "cast(cr_tran_narrative as string)", target_column: cr_tran_narrative}                         # sheet: WHEN stmt.AMOUNT_LCY > 0 THEN fund.CR_TXN_NARRATIVE ELSE NULL
+  - {source_expr: "cast(crf_curr_cd as string)", target_column: crf_curr_cd}                                     # CRF_CURRENCY
+  - {source_expr: "cast(crf_product_category_cd as string)", target_column: crf_product_category_cd}             # CRF_PROD_CAT
+  - {source_expr: "cast(crf_tran_cd as string)", target_column: crf_tran_cd}                                     # CRF_TXN_CODE
+  - {source_expr: "cast(crf_typ_cd as string)", target_column: crf_typ_cd}                                       # CRF_TYPE
+  - {source_expr: "cast(curr_nbr as string)", target_column: curr_nbr}                                           # CURR_NO
+  - {source_expr: "cast(curr_market as string)", target_column: curr_market}                                     # CURRENCY_MARKET
+  - {source_expr: "cast(customer_profit_loss_account as string)", target_column: customer_profit_loss_account}   # CUS_PL_ACCOUNT
+  - {source_expr: "cast(customer_cd as string)", target_column: customer_cd}                                     # CUSTOMER_ID -> V_CUSTOMER_CODE
+  - {source_expr: "cast(cycle_forward as string)", target_column: cycle_forward}                                 # CYCLE_FORWARD
+  - {source_expr: "cast(dr_narrative as string)", target_column: dr_narrative}                                   # FUNDS_TRANSFER.DBT_NARRATIVE on stmt.TRANS_REF = FUNDS_TRANSFER_ID -> V_DBT_NARRATIVE (C5b)
+  - {source_expr: "cast(dd_item_ref_nbr as string)", target_column: dd_item_ref_nbr}                             # DD_ITEM_REF (STMT only)
+  - {source_expr: "cast(dd_mandate_ref_nbr as string)", target_column: dd_mandate_ref_nbr}                       # DD_MANDT_REF (STMT only)
+  - {source_expr: "cast(deal_curr_cd as string)", target_column: deal_curr_cd}                                   # DEAL_CCY (STMT only)
+  - {source_expr: "cast(dealer_desk as string)", target_column: dealer_desk}                                     # DEALER_DESK
+  - {source_expr: "cast(dept_cd as string)", target_column: dept_cd}                                             # DEPARTMENT_CODE
+  - {source_expr: "cast(do_cr_check_flg as string)", target_column: do_cr_check_flg}                             # DO_CREDIT_CHECK (STMT only)
+  - {source_expr: "cast(NULL as string)", target_column: dont_show_stmt_flg}                                     # NULL - sheet "Hold. Default to NULL for now" (V_DONT_SHOWIN_STMT)
+  - {source_expr: "cast(dr_tran_narrative as string)", target_column: dr_tran_narrative}                         # sheet: WHEN stmt.AMOUNT_LCY <= 0 THEN fund.DR_TXN_NARRATIVE ELSE NULL
+  - {source_expr: "cast(draft_payee_nm as string)", target_column: draft_payee_nm}                               # DRAFT_PAYEE_NAME (STMT only)
+  - {source_expr: "cast(drawn_account_nbr as string)", target_column: drawn_account_nbr}                         # DRAWN_ACCOUNT (STMT only)
+  - {source_expr: "cast(dr_cr_typ_cd as string)", target_column: dr_cr_typ_cd}                                   # V_DRCR_IND: sheet AMT_LCY/AMOUNT_LCY negative D / positive C (STMT/CATEG; 0 -> NULL, C11)
+  - {source_expr: "cast(egl_cd as string)", target_column: egl_cd}                                               # EGL_CODE
+  - {source_expr: "cast(event_cd as string)", target_column: event_cd}                                           # V_EVENT: sheet "IF RECORD_STATUS = REVE THEN REVR ELSE NULL" (sheet: not for CATEG_ENTRY)
+  - {source_expr: "cast(expsr_dt as timestamp)", target_column: expsr_dt}                                        # EXPOSURE_DT/EXPOSURE_DATE
+  - {source_expr: "cast(ext_ref_nbr as string)", target_column: ext_ref_nbr}                                     # TRANS_REF/TRANS_REFERENCE -> V_EXTERNAL_REF_NO
+  - {source_expr: "cast(NULL as string)", target_column: financial_cycle}                                        # NULL - sheet "Hold. Default to NULL for now" (V_FINANCIAL_CYCLE)
+  - {source_expr: "cast(NULL as string)", target_column: gl_cd}                                                  # NULL - sheet "Drop" (V_GL_CODE)
+  - {source_expr: "cast(NULL as string)", target_column: ib_flg}                                                 # NULL - sheet "Revisit. Check with Nazeer. Default to NULL for now" (V_IB)
+  - {source_expr: "cast(NULL as string)", target_column: intercompany_balance_inclusion}                         # NULL - sheet "Default to NULL" (V_IC_BAL_INCLUSION)
+  - {source_expr: "cast(NULL as string)", target_column: instrmnt_cd}                                            # C3 NULL for now. Going forward: STMT_ENTRY_BANK_SORT_CDE.CHEQUE_NUMBER on STMT_ENTRY_ID - table not in bronze
+  - {source_expr: "cast(liquidation_mode as string)", target_column: liquidation_mode}                           # LIQUIDATION_MODE
+  - {source_expr: "cast(mask_narrative as string)", target_column: mask_narrative}                               # MASK_NARRATIVE (STMT only)
+  - {source_expr: "cast(mask_print as string)", target_column: mask_print}                                       # MASK_PRINT (STMT only)
+  - {source_expr: "cast(master_account_nbr as string)", target_column: master_account_nbr}                       # MASTER_ACCOUNT (STMT only)
+  - {source_expr: "cast(mis_cd as string)", target_column: mis_cd}                                               # ACCOUNT_OFCR/ACCOUNT_OFFICER -> V_MIS_CODE
+  - {source_expr: "cast(NULL as string)", target_column: mis_flg}                                                # NULL - sheet "Default to NULL" (V_MIS_FLAG)
+  - {source_expr: "cast(NULL as string)", target_column: mis_head}                                               # NULL - sheet "Hold. Default to NULL for now" (V_MIS_HEAD)
+  - {source_expr: "cast(ngtd_ref_nbr as string)", target_column: ngtd_ref_nbr}                                   # NEGOTIATED_REF_NUM
+  - {source_expr: "cast(NULL as string)", target_column: module}                                                 # NULL - sheet "DROP. Default to NULL" (V_MODULE)
+  - {source_expr: "cast(network_parameter as string)", target_column: network_parameter}                         # NET_PARAM
+  - {source_expr: "cast(original_curr_market as string)", target_column: original_curr_market}                   # ORIG_CCY_MARKET (STMT only)
+  - {source_expr: "cast(original_account_nbr as string)", target_column: original_account_nbr}                   # ORIGINAL_ACCT (STMT only)
+  - {source_expr: "cast(original_curr_cd as string)", target_column: original_curr_cd}                           # ORIGINAL_CCY
+  - {source_expr: "cast(original_value_dt as timestamp)", target_column: original_value_dt}                      # ORIGINAL_VD (STMT only)
+  - {source_expr: "cast(override_flg as string)", target_column: override_flg}                                   # FUNDS_TRANSFER.OVERRIDE -> V_OVERRIDE (same FT join, C5b)
+  - {source_expr: "cast(NULL as string)", target_column: period_cd}                                              # NULL - sheet "Logic need to revisit. Default to NULL for now" (V_PERIOD_CODE)
+  - {source_expr: "cast(profit_loss_category_cd as string)", target_column: profit_loss_category_cd}             # PL_CATEGORY
+  - {source_expr: "cast(payment_method_typ_cd as string)", target_column: payment_method_typ_cd}                 # PM_TYPE -> V_PM_TYPE
+  - {source_expr: "cast(position_typ_cd as string)", target_column: position_typ_cd}                             # POSITION_TYPE
+  - {source_expr: "cast(posting_typ_cd as string)", target_column: posting_typ_cd}                               # POSTING_TYPE (STMT only)
+  - {source_expr: "cast(prcss_forward_flg as string)", target_column: prcss_forward_flg}                         # PROCESS_FORWARD (STMT only)
+  - {source_expr: "cast(product_accrual_flg as string)", target_column: product_accrual_flg}                     # V_PRODUCT_ACCRUAL: sheet "Default to N"
+  - {source_expr: "cast(product_category_cd as string)", target_column: product_category_cd}                     # PRODUCT_CATEGORY
+  - {source_expr: "cast(NULL as string)", target_column: product_cd}                                             # NULL - sheet "Hold. Default to NULL for now" (V_PRODUCT_CODE)
+  - {source_expr: "cast(rc_dtl_id as string)", target_column: rc_dtl_id}                                         # RC_DETAIL_ID (STMT only)
+  - {source_expr: "cast(record_status_cd as string)", target_column: record_status_cd}                           # RECORD_STATUS
+  - {source_expr: "cast(rel_account_nbr as string)", target_column: rel_account_nbr}                             # ACCOUNT_NO/OUR_REFERENCE -> V_RELATED_ACCOUNT
+  - {source_expr: "cast(rel_customer_id as string)", target_column: rel_customer_id}                             # CUSTOMER_ID -> V_RELATED_CUSTOMER
+  - {source_expr: "cast(rel_ref_id as string)", target_column: rel_ref_id}                                       # OUR_REF/OUR_REFERENCE -> V_RELATED_REFERENCE
+  - {source_expr: "cast(reserved_11 as string)", target_column: reserved_11}                                     # RESERVED_11 (STMT only)
+  - {source_expr: "cast(reserved_12 as string)", target_column: reserved_12}                                     # RESERVED_12 (STMT only)
+  - {source_expr: "cast(reversal_marker_flg as string)", target_column: reversal_marker_flg}                     # REVERSAL_MARKER
+  - {source_expr: "cast(soft_acctng_dtl as string)", target_column: soft_acctng_dtl}                             # SOFT_ACCTNG_DTLS
+  - {source_expr: "cast(suppress_position_flg as string)", target_column: suppress_position_flg}                 # SUPPRESS_POSITION
+  - {source_expr: "cast(suspense_category_cd as string)", target_column: suspense_category_cd}                   # SUSPENSE_CATEGORY
+  - {source_expr: "cast(system_id_delete as string)", target_column: system_id_delete}                           # SYSTEM_ID -> V_SYSTEM_ID (T24 application code, text; the decimal system_id is the ETL column, C10)
+  - {source_expr: "cast(tax_exchange_rate as string)", target_column: tax_exchange_rate}                         # TAX_EXCH_RATE (STMT only)
+  - {source_expr: "cast(their_ref_id as string)", target_column: their_ref_id}                                   # THEIR_REF/THEIR_REFERENCE -> V_THEIR_REF
+  - {source_expr: "cast(tran_cd as string)", target_column: tran_cd}                                             # TRANSACTION_CODE -> V_TRN_CODE
+  - {source_expr: "cast(tran_ref_nbr as string)", target_column: tran_ref_nbr}                                   # STMT_ENTRY_ID/CATEG_ENTRY_ID/SPEC_ENTRY_ID -> V_TRN_REF_NO
+  - {source_expr: "cast(user_id as string)", target_column: user_id}                                             # INPUTTER -> V_USER_ID (sheet: not in CATEG_ENTRY)
+  - {source_expr: "cast(tran_mis_2 as string)", target_column: tran_mis_2}                                       # NOT in the sheet - mapped by same name from bronze txn_mis_2 (C12)
+  - {source_expr: "cast(tran_mis_3 as string)", target_column: tran_mis_3}                                       # NOT in the sheet - mapped by same name from bronze txn_mis_3 (C12)
+  - {source_expr: "cast(product_category_ck as string)", target_column: product_category_ck}                     # NOT in the sheet - mapped by same name (C12)
+  - {source_expr: "cast(NULL as decimal(10,0))", target_column: customer_key}                                    # C5 NULL for now. Going forward: CUSTOMER_KEY (Technical) - dim_customer lookup to confirm
+  - {source_expr: "cast(NULL as decimal(19,0))", target_column: dim_customer_sk}                                 # C5 NULL for now. Going forward: dim_customer SK lookup to confirm
+  - {source_expr: "DATE '{business_date}'", target_column: bus_dt}                                               # business date; partition
+  - {source_expr: "cast(salary_transfer_company_nm as string)", target_column: salary_transfer_company_nm}       # NOT in the sheet - mapped by meaning from bronze sal_tfr_comp_name (C12)
+  - {source_expr: "cast(NULL as string)", target_column: tran_mis}                                               # C12 NULL - not in the sheet, no bronze column. Going forward: source to confirm
+  - {source_expr: "cast(NULL as string)", target_column: commsn_mis}                                            # C12 NULL - not in the sheet, no bronze column. Going forward: source to confirm
+
+target:
+  table_path: "dib_gld_core.fct_all_ac_entries"   # gold DDL 25 Dec 2026 (Iceberg, partition bus_dt)
+  format: "table"
+  partition_column: "bus_dt"
+  write_mode: "replace_partition"                # rerun-safe: the day's rows deleted, then written
+  compression: "snappy"
