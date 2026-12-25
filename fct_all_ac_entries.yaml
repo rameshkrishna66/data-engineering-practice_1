@@ -24,6 +24,8 @@
 #   C9 prcssng_dt: bronze processing_date is STRING -> cast to timestamp; a value not in a date format becomes NULL
 #   C10 system_id (decimal ETL column) NULL; the query's SYSTEM_ID (V_SYSTEM_ID, text) has no clear gold column -> NOT
 #      written (system_id_delete NULL); t24_ref uses it exactly as the sheet's STG -> CDR rule
+#   C14 CATEG_ENTRY files have SUSPNSE_VALUE_DATE (as the query) - the live Hive DDL says suspense_value_date, so Hive shows
+#      that column NULL; admin DDL fix needed (name only). The YAML reads the file name.
 #   C13 RE_CONSOL rows: the query puts RSE.CONSOL_KEY_TYPE in the THEIR_REF position -> their_ref_id = consol_key_type
 #      for R rows, exactly as the query (looks like a query slip - ask the owner)
 #   *_key columns ("Technical" in the sheet), salary_transfer_company_nm, tran_mis, commsn_mis: not in the query -> NULL.
@@ -226,7 +228,7 @@ source_sql: |
         cast(cast(c.processing_date as timestamp) as timestamp) AS prcssng_dt,
         cast(c.repayment_date as timestamp) AS repayment_dt,
         cast(NULL as timestamp) AS stmt_1_dt,
-        cast(c.suspense_value_date as timestamp) AS suspense_value_dt,
+        cast(c.suspnse_value_date as timestamp) AS suspense_value_dt,   -- CATEG files: SUSPNSE_VALUE_DATE (as the query; live DDL spells it suspense_value_date)
         cast(NULL as timestamp) AS trade_dt,
         cast(c.booking_date as timestamp) AS tran_dt,
         cast(c.booking_date as timestamp) AS tran_initiate_dt,
