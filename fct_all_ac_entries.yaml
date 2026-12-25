@@ -24,6 +24,7 @@
 #   C9 prcssng_dt: bronze processing_date is STRING -> cast to timestamp; a value not in a date format becomes NULL
 #   C10 system_id (decimal ETL column) NULL; the query's SYSTEM_ID (V_SYSTEM_ID, text) has no clear gold column -> NOT
 #      written (system_id_delete NULL); t24_ref uses it exactly as the sheet's STG -> CDR rule
+#   C15 ALL sources are read by PATH: the live DDLs do not match the files (see sources). Admin DDL fixes are separate.
 #   C14 CATEG_ENTRY files have SUSPNSE_VALUE_DATE (as the query) - the live Hive DDL says suspense_value_date, so Hive shows
 #      that column NULL; admin DDL fix needed (name only). The YAML reads the file name.
 #   C13 RE_CONSOL rows: the query puts RSE.CONSOL_KEY_TYPE in the THEIR_REF position -> their_ref_id = consol_key_type
@@ -36,27 +37,34 @@
 table_name: "fct_all_ac_entries"
 table_type: "fact"
 
-# SOURCES: NO filter_column on purpose (C1 - folders have different business dates). If a table: read fails with
-#   "Parquet column cannot be converted", switch it to path: + format: "parquet" like the first three.
+# SOURCES: ALL read by PATH (25 Dec). The live Hive DDLs of these tables do not match their parquet files (DATE vs INT96,
+#   decimal(38,10) vs a different decimal, suspnse_value_date ...) and every table: read stopped on the next mismatch.
+#   A path read takes the column types from the files themselves; the casts in source_sql give the gold types.
+#   NO filter_column on purpose (C1 - folders have different business dates).
 sources:
-  - alias: s                                     # STMT_ENTRY - path read (DATE columns in the live DDL)
+  - alias: s                                     # STMT_ENTRY
     path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/stmt_entry"
     format: "parquet"
     where: "to_date(booking_date) = DATE '{business_date}'"      # query: SE.BOOKING_DATE = #BUSINESS_DATE#
-  - alias: c                                     # CATEG_ENTRY - path read
+  - alias: c                                     # CATEG_ENTRY
     path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/categ_entry"
     format: "parquet"
     where: "to_date(booking_date) = DATE '{business_date}'"      # query: CE.BOOKING_DATE = #BUSINESS_DATE#
-  - alias: r                                     # RE_CONSOL_SPEC_ENTRY
-    table: "dib_brz_t24.re_consol_spec_entry"
+  - alias: r                                     # RE_CONSOL_SPEC_ENTRY (table read failed 25 Dec: ac_entry_sr_no decimal mismatch)
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/re_consol_spec_entry"
+    format: "parquet"
     where: "to_date(booking_date) = DATE '{business_date}'"      # query: RSE.BOOKING_DATE = #BUSINESS_DATE#
-  - alias: n_s                                   # STMT_ENTRY_NARRATIVE - path read
+  - alias: n_s                                   # STMT_ENTRY_NARRATIVE - only the day's narratives are read (query filter)
     path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/stmt_entry_narrative"
     format: "parquet"
+    where: "to_date(banking_date_dl) = DATE '{business_date}'"   # query: BANKING_DATE_DL = #BUSINESS_DATE# (was 36.5 M rows unfiltered)
   - alias: n_c                                   # CATEG_ENTRY_NARRATIVE
-    table: "dib_brz_t24.categ_entry_narrative"
-  - alias: f                                     # FUNDS_TRANSFER
-    table: "dib_brz_t24.funds_transfer"
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/categ_entry_narrative"
+    format: "parquet"
+    where: "to_date(banking_date_dl) = DATE '{business_date}'"   # query: BANKING_DATE_DL = #BUSINESS_DATE# (was 13.3 M rows unfiltered)
+  - alias: f                                     # FUNDS_TRANSFER (all folders, newest version per id - C1)
+    path: "hdfs://CDP-UAT/warehouse/tablespace/external/bronze/dib_brz_t24.db/funds_transfer"
+    format: "parquet"
 
 source_sql: |
   WITH
